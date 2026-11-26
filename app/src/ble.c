@@ -63,6 +63,24 @@ enum advertising_type {
 static struct zmk_ble_profile profiles[ZMK_BLE_PROFILE_COUNT];
 static uint8_t active_profile;
 
+#if IS_ENABLED(CONFIG_ZMK_BLE_PROFILE_IDENTITIES)
+BUILD_ASSERT(CONFIG_BT_ID_MAX >= ZMK_BLE_PROFILE_COUNT,
+             "CONFIG_ZMK_BLE_PROFILE_IDENTITIES needs CONFIG_BT_ID_MAX >= number of BLE profiles");
+
+// Set once an identity exists for every profile. Until then (or if creating them failed) every
+// profile falls back to the default identity, which is the stock ZMK behaviour.
+static bool profile_identities_ready;
+
+static uint8_t profile_bt_id(uint8_t index) {
+    return profile_identities_ready ? index : BT_ID_DEFAULT;
+}
+#else
+static uint8_t profile_bt_id(uint8_t index) { return BT_ID_DEFAULT; }
+#endif
+
+// Identity the current advertising set was started with.
+static uint8_t advertising_id = BT_ID_DEFAULT;
+
 #define DEVICE_NAME CONFIG_BT_DEVICE_NAME
 #define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1)
 
@@ -132,7 +150,7 @@ bool zmk_ble_profile_is_connected(uint8_t index) {
     bt_addr_le_t *addr = &profiles[index].peer;
     if (!bt_addr_le_cmp(addr, BT_ADDR_LE_ANY)) {
         return false;
-    } else if ((conn = bt_conn_lookup_addr_le(BT_ID_DEFAULT, addr)) == NULL) {
+    } else if ((conn = bt_conn_lookup_addr_le(profile_bt_id(index), addr)) == NULL) {
         return false;
     }
 
@@ -153,32 +171,38 @@ bool zmk_ble_profile_is_connected(uint8_t index) {
 
 #define CHECKED_DIR_ADV()                                                                          \
     addr = zmk_ble_active_profile_addr();                                                          \
-    conn = bt_conn_lookup_addr_le(BT_ID_DEFAULT, addr);                                            \
+    conn = bt_conn_lookup_addr_le(profile_bt_id(active_profile), addr);                            \
     if (conn != NULL) { /* TODO: Check status of connection */                                     \
         LOG_DBG("Skipping advertising, profile host is already connected");                        \
         bt_conn_unref(conn);                                                                       \
         return 0;                                                                                  \
     }                                                                                              \
-    err = bt_le_adv_start(BT_LE_ADV_CONN_DIR_LOW_DUTY(addr), zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad),   \
-                          NULL, 0);                                                                \
+    adv_param = *BT_LE_ADV_CONN_DIR_LOW_DUTY(addr);                                                \
+    adv_param.id = profile_bt_id(active_profile);                                                  \
+    err = bt_le_adv_start(&adv_param, zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad), NULL, 0);                \
     if (err) {                                                                                     \
         LOG_ERR("Advertising failed to start (err %d)", err);                                      \
         return err;                                                                                \
     }                                                                                              \
+    advertising_id = adv_param.id;                                                                 \
     advertising_status = ZMK_ADV_DIR;
 
 #define CHECKED_OPEN_ADV()                                                                         \
-    err = bt_le_adv_start(ZMK_ADV_CONN_NAME, zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad), NULL, 0);         \
+    adv_param = *ZMK_ADV_CONN_NAME;                                                                \
+    adv_param.id = profile_bt_id(active_profile);                                                  \
+    err = bt_le_adv_start(&adv_param, zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad), NULL, 0);                \
     if (err) {                                                                                     \
         LOG_ERR("Advertising failed to start (err %d)", err);                                      \
         return err;                                                                                \
     }                                                                                              \
+    advertising_id = adv_param.id;                                                                 \
     advertising_status = ZMK_ADV_CONN;
 
 int update_advertising(void) {
     int err = 0;
     bt_addr_le_t *addr;
     struct bt_conn *conn;
+    struct bt_le_adv_param adv_param;
     enum advertising_type desired_adv = ZMK_ADV_NONE;
 
     if (zmk_ble_active_profile_is_open()) {
@@ -194,6 +218,13 @@ int update_advertising(void) {
         // desired_adv = ZMK_ADV_DIR;
     }
     LOG_DBG("advertising from %d to %d", advertising_status, desired_adv);
+
+    // Switching between two open/disconnected profiles keeps the same advertising type, but with
+    // per-profile identities the advertiser has to restart under the new profile's address.
+    if (desired_adv != ZMK_ADV_NONE && advertising_status != ZMK_ADV_NONE &&
+        advertising_id != profile_bt_id(active_profile)) {
+        CHECKED_ADV_STOP();
+    }
 
     switch (desired_adv + CURR_ADV(advertising_status)) {
     case ZMK_ADV_NONE + CURR_ADV(ZMK_ADV_DIR):
@@ -226,7 +257,7 @@ K_WORK_DEFINE(update_advertising_work, update_advertising_callback);
 
 static void clear_profile_bond(uint8_t profile) {
     if (bt_addr_le_cmp(&profiles[profile].peer, BT_ADDR_LE_ANY)) {
-        bt_unpair(BT_ID_DEFAULT, &profiles[profile].peer);
+        bt_unpair(profile_bt_id(profile), &profiles[profile].peer);
         set_profile_address(profile, BT_ADDR_LE_ANY);
     }
 }
@@ -256,6 +287,21 @@ int zmk_ble_active_profile_index(void) { return active_profile; }
 int zmk_ble_profile_index(const bt_addr_le_t *addr) {
     for (int i = 0; i < ZMK_BLE_PROFILE_COUNT; i++) {
         if (bt_addr_le_cmp(addr, &profiles[i].peer) == 0) {
+            return i;
+        }
+    }
+    return -ENODEV;
+}
+
+int zmk_ble_conn_profile_index(const struct bt_conn *conn) {
+    struct bt_conn_info info;
+
+    if (bt_conn_get_info(conn, &info)) {
+        return -ENODEV;
+    }
+
+    for (int i = 0; i < ZMK_BLE_PROFILE_COUNT; i++) {
+        if (profile_bt_id(i) == info.id && bt_addr_le_cmp(info.le.dst, &profiles[i].peer) == 0) {
             return i;
         }
     }
@@ -326,7 +372,7 @@ int zmk_ble_prof_disconnect(uint8_t index) {
 
     if (!bt_addr_le_cmp(addr, BT_ADDR_LE_ANY)) {
         return -ENODEV;
-    } else if ((conn = bt_conn_lookup_addr_le(BT_ID_DEFAULT, addr)) == NULL) {
+    } else if ((conn = bt_conn_lookup_addr_le(profile_bt_id(index), addr)) == NULL) {
         return -ENODEV;
     }
 
@@ -346,7 +392,7 @@ struct bt_conn *zmk_ble_active_profile_conn(void) {
     if (!bt_addr_le_cmp(addr, BT_ADDR_LE_ANY)) {
         LOG_WRN("Not sending, no active address for current profile");
         return NULL;
-    } else if ((conn = bt_conn_lookup_addr_le(BT_ID_DEFAULT, addr)) == NULL) {
+    } else if ((conn = bt_conn_lookup_addr_le(profile_bt_id(active_profile), addr)) == NULL) {
         LOG_WRN("Not sending, not connected to active profile");
         return NULL;
     }
@@ -495,7 +541,7 @@ static struct settings_handler profiles_handler = {
 #endif /* IS_ENABLED(CONFIG_SETTINGS) */
 
 static bool is_conn_active_profile(const struct bt_conn *conn) {
-    return bt_addr_le_cmp(bt_conn_get_dst(conn), &profiles[active_profile].peer) == 0;
+    return zmk_ble_conn_profile_index(conn) == active_profile;
 }
 
 static void connected(struct bt_conn *conn, uint8_t err) {
@@ -624,6 +670,13 @@ static void auth_cancel(struct bt_conn *conn) {
 }
 
 static bool pairing_allowed_for_current_profile(struct bt_conn *conn) {
+    struct bt_conn_info info;
+
+    // Only a host that came in through the active profile's identity may bond to it.
+    if (bt_conn_get_info(conn, &info) || info.id != profile_bt_id(active_profile)) {
+        return false;
+    }
+
     return zmk_ble_active_profile_is_open() ||
            (IS_ENABLED(CONFIG_BT_SMP_ALLOW_UNAUTH_OVERWRITE) &&
             bt_addr_le_cmp(zmk_ble_active_profile_addr(), bt_conn_get_dst(conn)) == 0);
@@ -658,7 +711,7 @@ static void auth_pairing_complete(struct bt_conn *conn, bool bonded) {
 
     if (!pairing_allowed_for_current_profile(conn)) {
         LOG_ERR("Pairing completed but current profile is not open: %s", addr);
-        bt_unpair(BT_ID_DEFAULT, dst);
+        bt_unpair(info.id, dst);
         return;
     }
 
@@ -690,12 +743,100 @@ static void zmk_ble_ready(int err) {
     update_advertising();
 }
 
+#if IS_ENABLED(CONFIG_ZMK_BLE_PROFILE_IDENTITIES)
+
+struct bond_lookup {
+    const bt_addr_le_t *addr;
+    bool found;
+};
+
+static void bond_lookup_cb(const struct bt_bond_info *info, void *user_data) {
+    struct bond_lookup *lookup = user_data;
+
+    if (bt_addr_le_cmp(&info->addr, lookup->addr) == 0) {
+        lookup->found = true;
+    }
+}
+
+static bool bond_exists(uint8_t id, const bt_addr_le_t *addr) {
+    struct bond_lookup lookup = {.addr = addr, .found = false};
+
+    bt_foreach_bond(id, bond_lookup_cb, &lookup);
+    return lookup.found;
+}
+
+static bool addr_needed_on_default_id(const bt_addr_le_t *addr) {
+    if (bt_addr_le_cmp(addr, &profiles[0].peer) == 0) {
+        return true;
+    }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE) && IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+    for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; i++) {
+        if (bt_addr_le_cmp(addr, &peripheral_addrs[i]) == 0) {
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+// Make sure identity N exists for every profile N. Identity 0 is created by the Bluetooth stack;
+// the others are generated once as static random addresses and persisted by the stack in "bt/id".
+static void setup_profile_identities(void) {
+    size_t count;
+
+    if (!bt_is_ready()) {
+        LOG_ERR("Bluetooth not ready, all profiles share the default identity");
+        return;
+    }
+
+    bt_id_get(NULL, &count);
+    if (count == 0) {
+        LOG_ERR("No default identity, all profiles share the default identity");
+        return;
+    }
+
+    while (count < ZMK_BLE_PROFILE_COUNT) {
+        int id = bt_id_create(NULL, NULL);
+        if (id < 0) {
+            LOG_ERR("Failed to create identity %d (err %d), all profiles share the default "
+                    "identity",
+                    (int)count, id);
+            return;
+        }
+        LOG_INF("Created identity %d for BLE profile %d", id, id);
+        count++;
+    }
+
+    profile_identities_ready = true;
+
+    // Bonds made before this feature was enabled all live on identity 0. A profile N > 0 holding
+    // such a bond can never reconnect (the host knows the old address), and while it looks taken
+    // it refuses new pairings. Free it so the host can simply be paired again.
+    for (int i = 1; i < ZMK_BLE_PROFILE_COUNT; i++) {
+        bt_addr_le_t *peer = &profiles[i].peer;
+
+        if (!bt_addr_le_cmp(peer, BT_ADDR_LE_ANY) || bond_exists(i, peer)) {
+            continue;
+        }
+
+        LOG_WRN("Profile %d has no bond on identity %d, clearing it for re-pairing", i, i);
+        if (bond_exists(BT_ID_DEFAULT, peer) && !addr_needed_on_default_id(peer)) {
+            bt_unpair(BT_ID_DEFAULT, peer);
+        }
+        set_profile_address(i, BT_ADDR_LE_ANY);
+    }
+}
+
+#endif // IS_ENABLED(CONFIG_ZMK_BLE_PROFILE_IDENTITIES)
+
 static int zmk_ble_complete_startup(void) {
 
 #if IS_ENABLED(CONFIG_ZMK_BLE_CLEAR_BONDS_ON_START)
     LOG_WRN("Clearing all existing BLE bond information from the keyboard");
 
-    bt_unpair(BT_ID_DEFAULT, NULL);
+    for (int id = 0; id < CONFIG_BT_ID_MAX; id++) {
+        bt_unpair(id, NULL);
+    }
 
     for (int i = 0; i < 8; i++) {
         char setting_name[15];
@@ -720,6 +861,10 @@ static int zmk_ble_complete_startup(void) {
     }
 
 #endif // IS_ENABLED(CONFIG_ZMK_BLE_CLEAR_BONDS_ON_START)
+
+#if IS_ENABLED(CONFIG_ZMK_BLE_PROFILE_IDENTITIES)
+    setup_profile_identities();
+#endif
 
     bt_conn_cb_register(&conn_callbacks);
     bt_conn_auth_cb_register(&zmk_ble_auth_cb_display);

@@ -131,7 +131,7 @@ static ssize_t write_hids_leds_report(struct bt_conn *conn, const struct bt_gatt
     }
 
     struct zmk_hid_led_report_body *report = (struct zmk_hid_led_report_body *)buf;
-    int profile = zmk_ble_profile_index(bt_conn_get_dst(conn));
+    int profile = zmk_ble_conn_profile_index(conn);
     if (profile < 0) {
         return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
     }
@@ -169,7 +169,7 @@ static ssize_t read_hids_mouse_input_report(struct bt_conn *conn, const struct b
 static ssize_t read_hids_mouse_feature_report(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                               void *buf, uint16_t len, uint16_t offset) {
 
-    int profile = zmk_ble_profile_index(bt_conn_get_dst(conn));
+    int profile = zmk_ble_conn_profile_index(conn);
     if (profile < 0) {
         LOG_DBG("   BT_ATT_ERR_UNLIKELY");
         return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
@@ -204,7 +204,7 @@ static ssize_t write_hids_mouse_feature_report(struct bt_conn *conn,
 
     struct zmk_hid_mouse_resolution_feature_report_body *report =
         (struct zmk_hid_mouse_resolution_feature_report_body *)buf;
-    int profile = zmk_ble_profile_index(bt_conn_get_dst(conn));
+    int profile = zmk_ble_conn_profile_index(conn);
     if (profile < 0) {
         return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
     }

@@ -212,6 +212,19 @@ config ZMK_BLE_MOUSE_REPORT_QUEUE_SIZE
 config ZMK_BLE_CLEAR_BONDS_ON_START
     bool "Configuration that clears all bond information from the keyboard on startup."
 
+config ZMK_BLE_PROFILE_IDENTITIES
+    bool "Give every BLE profile its own Bluetooth identity address"
+    depends on !ZMK_SPLIT || ZMK_SPLIT_ROLE_CENTRAL
+    select BT_EXT_ADV
+    help
+      Profile N advertises and bonds on Bluetooth identity N, so each profile
+      looks like a separate keyboard to hosts. This lets two profiles bond with
+      the same host adapter address, e.g. both OSes of a dual-boot PC.
+      Profile 0 keeps the existing identity. CONFIG_BT_ID_MAX must be at least
+      the number of BLE profiles. Extended advertising HCI commands are used so
+      each advertising set keeps its own random address while the split
+      central scans and connects with identity 0.
+
 # HID GATT notifications sent this way are *not* picked up by Linux, and possibly others.
 config BT_GATT_NOTIFY_MULTIPLE
     default n
